@@ -45,8 +45,10 @@
 
 #if HAVE_DISPATCH_H || HAVE_DISPATCH_DISPATCH_H
 #define NSOPERATION_QUEUE_UNDERLYING_QUEUE_IVAR dispatch_queue_t		underlyingQueue;
+#define NSOPERATION_QUEUE_BACKING_QUEUE_IVAR dispatch_queue_t backingQueue;
 #else
 #define NSOPERATION_QUEUE_UNDERLYING_QUEUE_IVAR
+#define NSOPERATION_QUEUE_BACKING_QUEUE_IVAR
 #endif // HAVE_DISPATCH_H || HAVE_DISPATCH_DISPATCH_H
 
 #define	GS_NSOperationQueue_IVARS \
@@ -60,7 +62,8 @@
   NSInteger		executing; \
   NSInteger		threadCount; \
   NSInteger		maxThreads; \
-  NSOPERATION_QUEUE_UNDERLYING_QUEUE_IVAR
+  NSOPERATION_QUEUE_UNDERLYING_QUEUE_IVAR \
+  NSOPERATION_QUEUE_BACKING_QUEUE_IVAR
 
 #import "Foundation/NSOperation.h"
 #import "Foundation/NSArray.h"
@@ -625,9 +628,23 @@ static NSArray	*empty = nil;
 GS_PRIVATE_INTERNAL(NSOperationQueue)
 
 
+/* With libdispatch, a queue hands the operations it starts to its underlying
+ * dispatch queue, or to a concurrent dispatch queue of its own, as Apple's
+ * swift-corelibs-foundation does: there's no thread per queue, and a serial
+ * underlying queue (or the main queue) runs them in order.
+ * Without it, each queue has its own pool of threads.
+ */
+#if HAVE_DISPATCH_H || HAVE_DISPATCH_DISPATCH_H
+#define GS_OPERATION_QUEUE_USES_DISPATCH 1
+#else
+#define GS_OPERATION_QUEUE_USES_DISPATCH 0
+#endif
+
 @interface	NSOperationQueue (Private)
 - (void) _execute;
+#if !GS_OPERATION_QUEUE_USES_DISPATCH
 - (void) _thread;
+#endif
 - (void) observeValueForKeyPath: (NSString *)keyPath
 		       ofObject: (id)object
                          change: (NSDictionary *)change
@@ -666,6 +683,10 @@ static NSOperationQueue *mainQueue = nil;
   if (nil == mainQueue)
     {
       mainQueue = [self new];
+
+      /* Serial, as on Apple's: its operations run one at a time, in order.
+       */
+      [mainQueue setMaxConcurrentOperationCount: 1];
 
 #if HAVE_DISPATCH_H || HAVE_DISPATCH_DISPATCH_H
       mainQueue->underlyingQueue = dispatch_get_main_queue();
@@ -888,11 +909,18 @@ static NSOperationQueue *mainQueue = nil;
   DESTROY(internal->cond);
   DESTROY(internal->lock);
 
+#if HAVE_DISPATCH_H || HAVE_DISPATCH_DISPATCH_H
   if (internal->underlyingQueue != NULL)
     {
       dispatch_release(internal->underlyingQueue);
       internal->underlyingQueue = NULL;
     }
+  if (internal->backingQueue != NULL)
+    {
+      dispatch_release(internal->backingQueue);
+      internal->backingQueue = NULL;
+    }
+#endif // HAVE_DISPATCH_H || HAVE_DISPATCH_DISPATCH_H
 
   GS_DESTROY_INTERNAL(NSOperationQueue);
   [super dealloc];
@@ -906,14 +934,16 @@ static NSOperationQueue *mainQueue = nil;
       internal->suspended = NO;
       internal->maxThreads = NSOperationQueueDefaultMaxConcurrentOperationCount;
       internal->operations = [NSMutableArray new];
-      internal->starting = [NSMutableArray new];
       internal->waiting = [NSMutableArray new];
       internal->lock = [NSRecursiveLock new];
       [internal->lock setName:
         [NSString stringWithFormat: @"lock-for-op-%p", self]];
+#if !GS_OPERATION_QUEUE_USES_DISPATCH
+      internal->starting = [NSMutableArray new];
       internal->cond = [[NSConditionLock alloc] initWithCondition: 0];
       [internal->cond setName:
         [NSString stringWithFormat: @"cond-for-op-%p", self]];
+#endif
     }
   return self;
 }
@@ -1098,14 +1128,135 @@ static NSOperationQueue *mainQueue = nil;
     }
 }
 
-#if HAVE_DISPATCH_H || HAVE_DISPATCH_DISPATCH_H
-static void dispatchQueueOperationCallback(void *context)
-{
-  NSOperation *op = (NSOperation *)context;
+#if GS_OPERATION_QUEUE_USES_DISPATCH
 
-  [op start];
+/* An operation that -_execute has handed to a dispatch queue, and the queue
+ * that started it.  Both are retained, and released by runOperation().
+ */
+typedef struct {
+  NSOperationQueue *queue;
+  NSOperation *op;
+} GSOperationQueueWork;
+
+/* Runs an operation on whichever thread its dispatch queue chose.
+ */
+static void
+runOperation(void *context)
+{
+  GSOperationQueueWork *work = (GSOperationQueueWork *)context;
+  NSOperationQueue *queue = work->queue;
+  NSOperation *op = work->op;
+  NSMutableDictionary *threadDictionary;
+  id previousQueue;
+
+  free(work);
+
+  ENTER_POOL
+  /* +currentQueue is the queue that started the running operation.
+   */
+  threadDictionary = [[NSThread currentThread] threadDictionary];
+  previousQueue = RETAIN([threadDictionary objectForKey: threadKey]);
+  [threadDictionary setObject: queue forKey: threadKey];
+
+  NS_DURING
+    {
+      [op start];
+    }
+  NS_HANDLER
+    {
+      NSLog(@"Problem running operation %@ ... %@", op, localException);
+    }
+  NS_ENDHANDLER
+
+  if (nil == previousQueue)
+    {
+      [threadDictionary removeObjectForKey: threadKey];
+    }
+  else
+    {
+      [threadDictionary setObject: previousQueue forKey: threadKey];
+      RELEASE(previousQueue);
+    }
+  RELEASE(op);
+  RELEASE(queue);
+  LEAVE_POOL
 }
-#endif // HAVE_DISPATCH_H || HAVE_DISPATCH_DISPATCH_H
+
+/* Check for operations which can be executed and start them.
+ */
+- (void) _execute
+{
+  NSInteger max;
+
+  [internal->lock lock];
+
+  max = [self maxConcurrentOperationCount];
+
+  if (NSOperationQueueDefaultMaxConcurrentOperationCount == max)
+    {
+      max = maxConcurrent;
+    }
+
+  NS_DURING
+    {
+      while (NO == [self isSuspended]
+        && max > internal->executing
+        && [internal->waiting count] > 0)
+        {
+          NSOperation *op;
+          GSOperationQueueWork *work;
+          dispatch_queue_t queue;
+
+          /* Take the first operation from the queue and start it executing.
+           * We set ourselves up as an observer for the operating finishing
+           * and we keep track of the count of operations we have started,
+           * but the actual startup is left to the NSOperation -start method.
+           */
+          op = RETAIN([internal->waiting objectAtIndex: 0]);
+          [internal->waiting removeObjectAtIndex: 0];
+          [op removeObserver: self forKeyPath: @"queuePriority"];
+          [op addObserver: self
+               forKeyPath: @"isFinished"
+                  options: NSKeyValueObservingOptionNew
+                  context: isFinishedCtxt];
+          internal->executing++;
+
+          work = malloc(sizeof(GSOperationQueueWork));
+          work->queue = RETAIN(self);
+          work->op = op; // runOperation() releases it
+
+          queue = internal->underlyingQueue;
+          if (NULL == queue)
+            {
+              /* Like Apple's, the queue's own concurrent dispatch queue,
+               * created when first needed and named after the queue.  The
+               * queue priority only decides which operation starts next.
+               */
+              if (NULL == internal->backingQueue)
+                {
+                  internal->backingQueue = dispatch_queue_create(
+                    [[self name] UTF8String], DISPATCH_QUEUE_CONCURRENT);
+                }
+              queue = internal->backingQueue;
+            }
+
+          /* Handed over in order while holding the lock, so a serial
+           * underlying queue (and the main queue) runs the operations in the
+           * order they were started.
+           */
+          dispatch_async_f(queue, work, runOperation);
+        }
+    }
+  NS_HANDLER
+    {
+      [internal->lock unlock];
+      [localException raise];
+    }
+  NS_ENDHANDLER
+  [internal->lock unlock];
+}
+
+#else // !GS_OPERATION_QUEUE_USES_DISPATCH
 
 - (void) _thread
 {
@@ -1161,20 +1312,7 @@ static void dispatchQueueOperationCallback(void *context)
               ENTER_POOL
               [NSThread setThreadPriority: [op threadPriority]];
 
-#if HAVE_DISPATCH_H || HAVE_DISPATCH_DISPATCH_H
-              dispatch_queue_t underlyingQueue = [self underlyingQueue];
-
-              if (nil != underlyingQueue)
-                {
-                  dispatch_sync_f(underlyingQueue, op, dispatchQueueOperationCallback);
-                }
-              else
-                {
-                  [op start];
-                }
-#else
               [op start];
-#endif // HAVE_DISPATCH_H || HAVE_DISPATCH_DISPATCH_H
               LEAVE_POOL
             }
           NS_HANDLER
@@ -1270,6 +1408,8 @@ static void dispatchQueueOperationCallback(void *context)
   [internal->lock unlock];
 }
 
+
+#endif // GS_OPERATION_QUEUE_USES_DISPATCH
 
 @end
 

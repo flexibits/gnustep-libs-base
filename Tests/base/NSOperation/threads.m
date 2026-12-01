@@ -138,7 +138,9 @@ static NSMutableArray *list = nil;
 int main()
 {
   ThreadCounter         *cnt;
+#if !(HAVE_DISPATCH_H || HAVE_DISPATCH_DISPATCH_H)
   int			tries;
+#endif
   id			old;
   id                    obj;
   NSMutableArray        *a;
@@ -209,9 +211,13 @@ int main()
 
   PASS(([cnt count] == 0), "thread did not exit immediately");
   [obj release];
-  /* Observed behavior on OSX 10.6 is that the thread exits after five seconds
+#if !(HAVE_DISPATCH_H || HAVE_DISPATCH_DISPATCH_H)
+  /* Without libdispatch each queue has its own threads.
+   * Observed behavior on OSX 10.6 is that the thread exits after five seconds
    * and the base library copies that 5 second lifetime... but who knows what
    * that might change to in future?
+   * With libdispatch, operations run on libdispatch's threads, which it
+   * manages itself.
    */
   [NSThread sleepForTimeInterval: 5.0];
   /* Allow some extra time in case the machine is slow etc.
@@ -221,6 +227,7 @@ int main()
       [NSThread sleepForTimeInterval: 0.1];
     }
   PASS(([cnt count] == 1), "thread exit occurs withing ten seconds");
+#endif
 
   PASS(([NSOperationQueue currentQueue] == [NSOperationQueue mainQueue]), "current queue outside -main is main queue");
   PASS(([NSOperationQueue mainQueue] != nil), "main queue is not nil");
