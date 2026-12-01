@@ -735,6 +735,13 @@ static NSOperationQueue *mainQueue = nil;
   if (NSNotFound == [internal->operations indexOfObjectIdenticalTo: op]
     && NO == [op isFinished])
     {
+      if ([internal->operations count] == 0)
+        {
+          /* Like Apple's, the queue keeps itself alive while it has
+           * operations; released when the last one finishes.
+           */
+          RETAIN(self);
+        }
       [op addObserver: self
 	   forKeyPath: @"isReady"
 	      options: NSKeyValueObservingOptionNew
@@ -818,6 +825,13 @@ static NSOperationQueue *mainQueue = nil;
 		  toAdd--;
 		  continue;
 		}
+              if ([internal->operations count] == 0)
+                {
+                  /* Like Apple's, the queue keeps itself alive while it has
+                   * operations; released when the last one finishes.
+                   */
+                  RETAIN(self);
+                }
 	      [op addObserver: self
 		   forKeyPath: @"isReady"
 		      options: NSKeyValueObservingOptionNew
@@ -1020,6 +1034,8 @@ static NSOperationQueue *mainQueue = nil;
                          change: (NSDictionary *)change
                         context: (void *)context
 {
+  BOOL lastOperationFinished = NO;
+
   /* We observe three properties in sequence ...
    * isReady (while we wait for an operation to be ready)
    * queuePriority (when priority of a ready operation may change)
@@ -1037,7 +1053,12 @@ static NSOperationQueue *mainQueue = nil;
           [self willChangeValueForKey: @"operations"];
           [self willChangeValueForKey: @"operationCount"];
           [internal->lock lock];
-          [internal->operations removeObjectIdenticalTo: object];
+          if (NSNotFound
+            != [internal->operations indexOfObjectIdenticalTo: object])
+            {
+              [internal->operations removeObjectIdenticalTo: object];
+              lastOperationFinished = ([internal->operations count] == 0);
+            }
           [internal->lock unlock];
           [self didChangeValueForKey: @"operationCount"];
           [self didChangeValueForKey: @"operations"];
@@ -1067,6 +1088,14 @@ static NSOperationQueue *mainQueue = nil;
       [internal->lock unlock];
     }
   [self _execute];
+
+  if (YES == lastOperationFinished)
+    {
+      /* Balances the retain when the first operation was added; this may
+       * deallocate the queue, so it must be the last use of self.
+       */
+      RELEASE(self);
+    }
 }
 
 #if HAVE_DISPATCH_H || HAVE_DISPATCH_DISPATCH_H
