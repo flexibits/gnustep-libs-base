@@ -576,8 +576,8 @@ static id clientForHandle(void *data, NSURLHandle *hdl)
 /**
  * Designated NSURL initializer. Parses aUrlString into URL components.
  *
- * Returns nil for nil aUrlString; non-ASCII input; invalid percent-encoding;
- * and strings with no scheme and no base URL.
+ * Returns nil for nil aUrlString, non-ASCII input, invalid percent-encoding,
+ * and strings with no scheme or base URL unless they begin with a single '/'.
  *
  * When forceHierarchical is YES the URL is parsed as hierarchical (with an
  * authority) even if it lacks '://'. Used for custom app schemes such as
@@ -686,7 +686,8 @@ static id clientForHandle(void *data, NSURLHandle *hdl)
         if (buf->scheme == nil && base != nil) {
             buf->scheme = RETAIN(base->scheme);
         }
-        if (buf->scheme == nil && base == nil) {
+        BOOL isRootRelativePath = start[0] == '/' && start[1] != '/';
+        if (buf->scheme == nil && base == nil && !isRootRelativePath) {
             free(workBuf);
             RELEASE(self);
             return nil;
