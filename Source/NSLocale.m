@@ -782,60 +782,138 @@ static NSRecursiveLock *classLock = nil;
 {
   id result = nil;
 #if GS_USE_ICU == 1
+  NSDictionary	*identifierComponents = nil;
+  NSString	*mSys = nil;
+  BOOL		cacheIsEmpty;
+  id		cached;
+
   if (key == NSLocaleIdentifier || key == NSLocaleCollatorIdentifier)
-    return _localeId;
-
-  if ((result = [_components objectForKey: key]))
-    return result;
-
-  if ([_components count] == 0)
     {
-      [_components addEntriesFromDictionary:
-        [NSLocale componentsFromLocaleIdentifier: _localeId]];
-      if ((result = [_components objectForKey: key]))
-        return result;
+      return _localeId;
     }
-  
-  if ([key isEqualToString: NSLocaleUsesMetricSystem])
+
+  [classLock lock];
+  result = RETAIN([_components objectForKey: key]);
+  cacheIsEmpty = ([_components count] == 0);
+
+  if (result == nil)
     {
-      NSString *mSys = [_components objectForKey: key];
-      mSys = (mSys == nil) ? [self _getMeasurementSystem] : mSys;
-      if (mSys != nil)
+      mSys = RETAIN([_components objectForKey: NSLocaleMeasurementSystem]);
+    }
+
+  [classLock unlock];
+  AUTORELEASE(mSys);
+
+  if (result != nil)
+    {
+      return AUTORELEASE(result);
+    }
+
+  if (cacheIsEmpty)
+    {
+      identifierComponents =
+        [NSLocale componentsFromLocaleIdentifier: _localeId];
+      result = [identifierComponents objectForKey: key];
+    }
+
+  if (result == nil)
+    {
+      if ([key isEqualToString: NSLocaleUsesMetricSystem])
         {
-          [_components setValue: mSys forKey: NSLocaleMeasurementSystem];
-          if ([mSys isEqualToString: @"Metric"])
-            result = [NSNumber numberWithBool: YES];
-          else
-            result = [NSNumber numberWithBool: NO];
+          mSys = (mSys == nil) ? [self _getMeasurementSystem] : mSys;
+
+          if (mSys != nil)
+            {
+              if ([mSys isEqualToString: @"Metric"])
+                {
+                  result = [NSNumber numberWithBool: YES];
+                }
+              else
+                {
+                  result = [NSNumber numberWithBool: NO];
+                }
+            }
+        }
+      else if ([key isEqualToString: NSLocaleMeasurementSystem])
+        {
+          result = [self _getMeasurementSystem];
+        }
+      else if ([key isEqualToString: NSLocaleExemplarCharacterSet])
+        {
+          result = [self _getExemplarCharacterSet];
+        }
+#if OS_API_VERSION(MAC_OS_X_VERSION_10_6, GS_API_LATEST)
+      else if ([key isEqualToString: NSLocaleQuotationBeginDelimiterKey])
+        {
+          result = [self _getDelimiterWithType: ULOCDATA_QUOTATION_START];
+        }
+      else if ([key isEqualToString: NSLocaleQuotationEndDelimiterKey])
+        {
+          result = [self _getDelimiterWithType: ULOCDATA_QUOTATION_END];
+        }
+      else if ([key isEqualToString: NSLocaleAlternateQuotationBeginDelimiterKey])
+        {
+          result = [self _getDelimiterWithType: ULOCDATA_ALT_QUOTATION_START];
+        }
+      else if ([key isEqualToString: NSLocaleAlternateQuotationEndDelimiterKey])
+        {
+          result = [self _getDelimiterWithType: ULOCDATA_ALT_QUOTATION_END];
+        }
+#endif
+      else if ([key isEqualToString: NSLocaleCalendar])
+        {
+          result = [self _getCalendar];
+        }
+      else if ([key isEqualToString: NSLocaleDecimalSeparator])
+        {
+          result = [self _getDecimalSeparator];
+        }
+      else if ([key isEqualToString: NSLocaleGroupingSeparator])
+        {
+          result = [self _getGroupingSeparator];
+        }
+      else if ([key isEqualToString: NSLocaleCurrencySymbol])
+        {
+          result = [self _getCurrencySymbol];
+        }
+      else if ([key isEqualToString: NSLocaleCurrencyCode])
+        {
+          result = [self _getCurrencyCode];
         }
     }
-  else if ([key isEqualToString: NSLocaleMeasurementSystem])
-    result = [self _getMeasurementSystem];
-  else if ([key isEqualToString: NSLocaleExemplarCharacterSet])
-    result = [self _getExemplarCharacterSet];
-#if OS_API_VERSION(MAC_OS_X_VERSION_10_6, GS_API_LATEST)
-  else if ([key isEqualToString: NSLocaleQuotationBeginDelimiterKey])
-    result = [self _getDelimiterWithType: ULOCDATA_QUOTATION_START];
-  else if ([key isEqualToString: NSLocaleQuotationEndDelimiterKey])
-    result = [self _getDelimiterWithType: ULOCDATA_QUOTATION_END];
-  else if ([key isEqualToString: NSLocaleAlternateQuotationBeginDelimiterKey])
-    result = [self _getDelimiterWithType: ULOCDATA_ALT_QUOTATION_START];
-  else if ([key isEqualToString: NSLocaleAlternateQuotationEndDelimiterKey])
-    result = [self _getDelimiterWithType: ULOCDATA_ALT_QUOTATION_END];
+
+  /* If another thread cached a value while this one was working it out,
+   * answer that one, so every caller gets the same object.
+   */
+  [classLock lock];
+
+  if (identifierComponents != nil && [_components count] == 0)
+    {
+      [_components addEntriesFromDictionary: identifierComponents];
+    }
+
+  if (mSys != nil
+    && [_components objectForKey: NSLocaleMeasurementSystem] == nil)
+    {
+      [_components setValue: mSys forKey: NSLocaleMeasurementSystem];
+    }
+
+  cached = [_components objectForKey: key];
+
+  if (cached != nil)
+    {
+      result = cached;
+    }
+  else
+    {
+      [_components setValue: result forKey: key];
+    }
+
+  RETAIN(result);
+  [classLock unlock];
+  AUTORELEASE(result);
 #endif
-  else if ([key isEqualToString: NSLocaleCalendar])
-    result = [self _getCalendar];
-  else if ([key isEqualToString: NSLocaleDecimalSeparator])
-    result = [self _getDecimalSeparator];
-  else if ([key isEqualToString: NSLocaleGroupingSeparator])
-    result = [self _getGroupingSeparator];
-  else if ([key isEqualToString: NSLocaleCurrencySymbol])
-    result = [self _getCurrencySymbol];
-  else if ([key isEqualToString: NSLocaleCurrencyCode])
-    result = [self _getCurrencyCode];
-  
-  [_components setValue: result forKey: key];
-#endif
+
   return result;
 }
 
